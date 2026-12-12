@@ -322,6 +322,44 @@ def test_a_capped_name_length_still_runs_every_length_sensitive_variant(workdir)
     assert "DECLARED GAP CLOSED" not in plain.stderr, "nothing probes a cap that was never set"
 
 
+@needs_reference
+def test_a_capped_path_length_still_runs_the_deep_path_and_says_so(workdir):
+    """The cap shortens the deep path without dropping the variant, and the run says what it gave up."""
+    capped = switches(workdir, "--max-path-length", "1000")
+    shutil.rmtree(workdir)
+    workdir.mkdir()
+    plain = switches(workdir)
+
+    assert capped.exit == 0, f"a capped run was charged as a problem: {capped.stderr.strip()[-2000:]}"
+    assert "DECLARED GAP: --max-path-length 1000" in capped.stderr
+    assert "path_is_not_truncated=2" in capped.stdout, "both writers must still run the variant under the cap"
+
+    assert plain.exit == 0, f"the control run failed: {plain.stderr.strip()[-2000:]}"
+    assert "--max-path-length" not in plain.stderr, "NEGATIVE CONTROL: nothing to declare without a cap"
+    assert "path_is_not_truncated=2" in plain.stdout
+
+
+@needs_reference
+def test_a_capped_deep_path_that_loses_its_leaf_is_caught(workdir, tmp_path):
+    """A store that drops the deep leaf after reading it back, as a client cache refreshing a directory can,
+    still fails the run with the cap on, and the failure names the errno and the path."""
+    source = mutate(HAMMER.read_text(),
+                    "                    if not stat.S_ISREG(os.stat(leaf).st_mode):\n",
+                    "                    os.unlink(leaf)\n"
+                    "                    if not stat.S_ISREG(os.stat(leaf).st_mode):\n")
+    mutant = tmp_path / "fshammer_mutant.py"
+    mutant.write_text(source)
+
+    run = hammer(workdir, "--procs", "2", "--seed", "11", "--max-path-length", "1000", script=mutant)
+
+    assert run.exit != 0, "a deep leaf vanished and the capped run passed"
+    failure = re.search(r"FAIL namespace/path_is_not_truncated: .*", run.stderr)
+    assert failure, "no FAIL line names the variant"
+    assert "FileNotFoundError" in failure[0] and "No such file or directory" in failure[0], \
+        f"the missing leaf must surface as ENOENT, not a bare assertion: {failure[0][:400]}"
+    assert "leaf.bin" in failure[0], f"the FAIL line must carry the path: {failure[0][:400]}"
+
+
 def test_every_symlink_call_goes_through_the_refusal_wrapper():
     """A raw os.symlink/os.link FAILS on a store with no links, where the wrapper DECLARES the same refusal.
 

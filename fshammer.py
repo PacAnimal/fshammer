@@ -857,6 +857,39 @@ def probe_the_cap(directory: str) -> bool:
             pass
 
 
+# path_is_not_truncated climbs until its deepest directory is this many characters long or this many
+# levels deep, whichever comes first
+DEEP_PATH_TARGET = 3000
+DEEP_PATH_LEVELS = 120
+DEEP_PATH_COMPONENT = "component-of-a-fairly-long-name-%03d"
+DEEP_PATH_LEAF = "leaf.bin"
+
+# longest path path_is_not_truncated builds, in bytes below --dir with the leaf included (--max-path-length),
+# or None for no cap. For clients that cannot carry a long path, such as a WebDAV client whose XML parser
+# drops a long href. Read from the environment so spawned workers see it.
+MAX_PATH_LENGTH = int(os.environ.get("FSHAMMER_MAX_PATH_LENGTH") or 0) or None
+# the smallest cap that still leaves room for several levels under the variant's own prefix
+MIN_PATH_LENGTH = 256
+
+
+def path_below(path: str, directory: str) -> int:
+    """How many bytes of path lie below directory: what --max-path-length counts."""
+    return len(os.fsencode(os.path.relpath(path, directory)))
+
+
+def deep_path_plan(root: str, directory: str) -> list[str]:
+    """The directories path_is_not_truncated creates under root, shallowest first: one per level until
+    DEEP_PATH_TARGET or DEEP_PATH_LEVELS, stopping early where the leaf would pass --max-path-length."""
+    plan: list[str] = []
+    here = root
+    while len(here) < DEEP_PATH_TARGET and len(plan) < DEEP_PATH_LEVELS:
+        here = os.path.join(here, DEEP_PATH_COMPONENT % len(plan))
+        if MAX_PATH_LENGTH is not None and path_below(os.path.join(here, DEEP_PATH_LEAF), directory) > MAX_PATH_LENGTH:
+            break
+        plan.append(here)
+    return plan
+
+
 def name_lengths() -> list[int]:
     """Component lengths for long_names, up to and always including MAX_NAME_LENGTH."""
     return sorted({length for length in (64, 128, 200) if length < MAX_NAME_LENGTH} | {MAX_NAME_LENGTH})
@@ -2096,8 +2129,7 @@ def hammer_namespace(directory: str, writer: int, deadline: float,
                 os.makedirs(here, exist_ok=True)
                 depth = 0
                 try:
-                    while len(here) < 3000 and depth < 120:
-                        here = os.path.join(here, "component-of-a-fairly-long-name-%03d" % depth)
+                    for here in deep_path_plan(d, directory):
                         os.mkdir(here)
                         depth += 1
                 except OSError as exc:
@@ -2108,7 +2140,7 @@ def hammer_namespace(directory: str, writer: int, deadline: float,
                 if depth == 0:
                     raise AssertionError(f"{d}: could not create even one subdirectory")
 
-                leaf = os.path.join(here, "leaf.bin")
+                leaf = os.path.join(here, DEEP_PATH_LEAF)
                 body = payload(b"deeppath", 1024)
                 try:
                     write_whole(leaf, body)
@@ -2121,9 +2153,10 @@ def hammer_namespace(directory: str, writer: int, deadline: float,
                         raise AssertionError(
                             f"a file {len(leaf)} characters down does not read back — the path was accepted "
                             f"and the bytes went somewhere else")
-                    # the file must be at the full path; a truncated path would pass the read above too
-                    if not os.path.isfile(leaf):
-                        raise AssertionError(f"{leaf}: written and read back, and stat cannot find it")
+                    # the file must be at the full path; a truncated path would pass the read above too. stat
+                    # rather than isfile, so a missing leaf fails with its errno and path
+                    if not stat.S_ISREG(os.stat(leaf).st_mode):
+                        raise AssertionError(f"{leaf}: written and read back, and stat finds no regular file there")
                     if os.path.basename(here) not in os.listdir(os.path.dirname(here)):
                         raise AssertionError(
                             f"the deepest directory is missing from its own parent's listing at depth {depth} "
@@ -5155,6 +5188,13 @@ def hammer() -> int:
                     help="longest path component to create, 16 to 255 (default 255). For stores that reserve "
                          "part of a name, such as a WebDAV client that caches entries as local files with a "
                          "suffix. Length checks still run, at this limit; the difference is reported as a gap.")
+    # likewise --max-path-length, for path_is_not_truncated
+    ap.add_argument("--max-path-length", type=int, default=None, metavar="BYTES",
+                    help=f"longest path namespace/path_is_not_truncated builds, in bytes below --dir with its "
+                         f"leaf file included, at least {MIN_PATH_LENGTH} (default: no cap, so it climbs until "
+                         f"the full path is {DEEP_PATH_TARGET} characters or {DEEP_PATH_LEVELS} levels deep). For "
+                         f"clients that cannot carry a long path. The path is still as deep as fits; the "
+                         f"difference is reported as a gap.")
     ap.add_argument("--declare-gap", action="append", default=[], metavar="PHASE[/VARIANT]",
                     help="skip a phase or one variant of it, reported as a gap. Repeatable. Phases: "
                          + ", ".join(sorted({phase.key for phase in VARIANT_PHASES} | DECLARABLE_PHASES))
@@ -5176,7 +5216,7 @@ def hammer() -> int:
     args = ap.parse_args()
 
     global _MOUNT_ROOT, _ALT_ROOT, _SERVER_ROOT, _SINGLE_WRITER_HANDLE, _NO_MAP, _NO_LOCK, _DECLARED_GAPS
-    global MAX_NAME_LENGTH
+    global MAX_NAME_LENGTH, MAX_PATH_LENGTH
     _MOUNT_ROOT, _ALT_ROOT, _SERVER_ROOT = args.dir, args.alt_dir, args.server_root
     _SINGLE_WRITER_HANDLE = args.single_writer_handle
     _NO_MAP = args.no_map
@@ -5191,6 +5231,9 @@ def hammer() -> int:
     if not 16 <= args.max_name_length <= NAME_MAX:
         ap.error(f"--max-name-length {args.max_name_length}: must be between 16 and {NAME_MAX} (NAME_MAX)")
     MAX_NAME_LENGTH = args.max_name_length
+    if args.max_path_length is not None and args.max_path_length < MIN_PATH_LENGTH:
+        ap.error(f"--max-path-length {args.max_path_length}: must be at least {MIN_PATH_LENGTH}")
+    MAX_PATH_LENGTH = args.max_path_length
 
     # only phase names can be checked up front; variant names are checked after the run
     known = {phase.key for phase in VARIANT_PHASES} | DECLARABLE_PHASES
@@ -5217,6 +5260,7 @@ def hammer() -> int:
     os.environ["FSHAMMER_NO_MAP"] = "1" if args.no_map else ""
     os.environ["FSHAMMER_NO_LOCK"] = "1" if args.no_lock else ""
     os.environ["FSHAMMER_MAX_NAME_LENGTH"] = str(args.max_name_length)
+    os.environ["FSHAMMER_MAX_PATH_LENGTH"] = str(args.max_path_length or "")
     if args.fill_budget is not None:
         globals()["FILL_BUDGET"] = args.fill_budget
     if args.alt_dir:
@@ -5396,6 +5440,12 @@ def hammer() -> int:
         else:
             print(f"  (a {NAME_MAX}-byte name was probed before the run and refused, so the cap is needed)",
                   file=sys.stderr)
+    if MAX_PATH_LENGTH is not None:
+        print(f"  DECLARED GAP: --max-path-length {MAX_PATH_LENGTH}, so namespace/path_is_not_truncated built "
+              f"its deep path only as far as fits in {MAX_PATH_LENGTH} bytes below --dir, where it otherwise "
+              f"climbs until the full path is {DEEP_PATH_TARGET} characters or {DEEP_PATH_LEVELS} levels deep. "
+              f"A store that truncates or loses only longer paths would not be caught by this run.",
+              file=sys.stderr)
     if _NO_MAP:
         print("  DECLARED GAP: --no-map, so no file was memory-mapped and mmap reads and writes were not "
               "tested.",

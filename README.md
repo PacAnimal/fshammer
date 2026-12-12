@@ -122,6 +122,7 @@ writers are not hit by the full disk.
 | `--fill-budget BYTES` | 2 GiB | most the ENOSPC check writes (plus up to 64 MiB). It runs only when `statvfs` reports less free space than this |
 | `--single-writer-handle` | | one write descriptor per own-file, and `pwrite` at end-of-file instead of `O_APPEND` for positional writes, for clients that cache writes. Reported as a gap |
 | `--max-name-length BYTES` | `255` | longest path component to create, 16 to 255, for stores that reserve part of a name. Length checks run at this limit instead; the difference is reported as a gap |
+| `--max-path-length BYTES` | | longest path `namespace/path_is_not_truncated` builds, counted in bytes below `--dir` with its leaf file included, at least 256. It still builds as deep as fits; the difference is reported as a gap |
 | `--no-map` | | skip the `mmap` variants. Reported as a gap |
 | `--no-lock` | | skip the locks phase. Reported as a gap |
 | `--declare-gap PHASE[/VARIANT]` | | skip a phase or one variant, reported as a gap. Repeatable. Phases: `contest`, `identity`, `inode`, `locks`, `malice`, `namespace`, `publish`, `shared`, `sqlite`, `walk`. An unknown phase is rejected; a variant name that matches nothing is a `FAIL` |
@@ -168,6 +169,9 @@ python3 fshammer.py --dir /mnt/small/fsh --duration 0
 
 A davfs2 WebDAV mount. davfs2 names its local cache files after the entry plus a suffix, so file names over
 248 bytes and directory names over 244 bytes fail, and `--max-name-length 244` keeps every name within that.
+Its HTTP library, neon, reads no href longer than 2046 bytes, so a deeper path vanishes from davfs2's cache when
+the directory above it is refreshed; `--max-path-length` set to 2046 minus the length of `--dir`'s own href,
+trailing slash included, keeps every href readable.
 `sparse_far_offset` is skipped because davfs2 would upload the whole 4 GiB file. The run still exits 1 on
 davfs2 1.7.3, with the failures described in
 [showcase/README.md](https://github.com/PacAnimal/fshammer/blob/main/showcase/README.md#davfs2):
