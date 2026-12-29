@@ -1,0 +1,60 @@
+name: Weekly
+
+# The showcase, once a week, tried up to six times, an hour apart: a package server that is down or an
+# outcome that varies does not fail it. This run fails, and notifies, only when all six did. A push runs the
+# showcase once.
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  # three jobs: one has six hours at most, and a showcase run can take over one
+  tries-1-2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      run: ${{ steps.showcase.outputs.run }}
+      passed: ${{ steps.showcase.outputs.passed }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: showcase
+        run: scripts/showcase/weekly.sh 1 2
+
+  tries-3-4:
+    needs: tries-1-2
+    if: needs.tries-1-2.outputs.passed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      run: ${{ steps.showcase.outputs.run }}
+      passed: ${{ steps.showcase.outputs.passed }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: showcase
+        env:
+          RUN: ${{ needs.tries-1-2.outputs.run }}
+        run: scripts/showcase/weekly.sh 3 4 "$RUN"
+
+  tries-5-6:
+    needs: tries-3-4
+    if: needs.tries-3-4.outputs.passed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - id: showcase
+        env:
+          RUN: ${{ needs.tries-3-4.outputs.run }}
+        run: scripts/showcase/weekly.sh 5 6 "$RUN"
+      - name: All six failed
+        if: steps.showcase.outputs.passed != 'true'
+        run: exit 1
